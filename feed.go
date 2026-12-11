@@ -18,6 +18,7 @@ import (
 
 	"github.com/gorilla/feeds"
 	"github.com/gorilla/mux"
+	"github.com/writeas/impart"
 	"github.com/writeas/web-core/log"
 )
 
@@ -53,7 +54,13 @@ func ViewFeed(app *App, w http.ResponseWriter, req *http.Request) error {
 		c, err = app.db.GetCollection(alias)
 	}
 	if err != nil {
-		return nil
+		if !app.cfg.App.SingleUser {
+			if finalAlias := redirectCollectionAlias(app, alias); finalAlias != "" {
+				cr := &collectionReq{alias: alias, prefix: mux.Vars(req)["prefix"]}
+				return impart.HTTPError{http.StatusMovedPermanently, collectionRedirectLocation(req, cr, finalAlias)}
+			}
+		}
+		return err
 	}
 
 	silenced, err := app.db.IsUserSilenced(c.OwnerID)

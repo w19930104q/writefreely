@@ -352,6 +352,11 @@ func handleViewPost(app *App, w http.ResponseWriter, r *http.Request) error {
 		return impart.HTTPError{http.StatusMovedPermanently, fmt.Sprintf("/%s/", friendlyID)}
 	}
 
+	// A renamed blog may be requested without its canonical trailing slash.
+	if finalAlias := redirectCollectionAlias(app, friendlyID); finalAlias != "" {
+		return impart.HTTPError{http.StatusMovedPermanently, fmt.Sprintf("/%s/", finalAlias)}
+	}
+
 	// Normalize the URL, redirecting user to consistent post URL
 	if friendlyID != strings.ToLower(friendlyID) {
 		return impart.HTTPError{http.StatusMovedPermanently, fmt.Sprintf("/%s", strings.ToLower(friendlyID))}
@@ -1530,9 +1535,9 @@ func viewCollectionPost(app *App, w http.ResponseWriter, r *http.Request) error 
 		if err, ok := err.(impart.HTTPError); ok {
 			if err.Status == http.StatusNotFound {
 				// Redirect if necessary
-				newAlias := app.db.GetCollectionRedirect(cr.alias)
-				if newAlias != "" {
-					return impart.HTTPError{http.StatusFound, "/" + newAlias + "/" + slug}
+				finalAlias := redirectCollectionAlias(app, cr.alias)
+				if finalAlias != "" {
+					return impart.HTTPError{http.StatusMovedPermanently, collectionRedirectLocation(r, cr, finalAlias)}
 				}
 			}
 		}

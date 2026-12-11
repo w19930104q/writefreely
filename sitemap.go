@@ -17,6 +17,7 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/ikeikeikeike/go-sitemap-generator/v2/stm"
+	"github.com/writeas/impart"
 	"github.com/writeas/web-core/log"
 )
 
@@ -56,6 +57,12 @@ func handleViewSitemap(app *App, w http.ResponseWriter, r *http.Request) error {
 		c, err = app.db.GetCollection(alias)
 	}
 	if err != nil {
+		if !app.cfg.App.SingleUser {
+			if finalAlias := redirectCollectionAlias(app, alias); finalAlias != "" {
+				cr := &collectionReq{alias: alias, prefix: vars["prefix"]}
+				return impart.HTTPError{http.StatusMovedPermanently, collectionRedirectLocation(r, cr, finalAlias)}
+			}
+		}
 		return err
 	}
 	c.hostName = app.cfg.App.Host

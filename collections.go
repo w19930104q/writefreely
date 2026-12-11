@@ -769,10 +769,11 @@ func processCollectionPermissions(app *App, cr *collectionReq, u *User, w http.R
 						return nil, impart.HTTPError{http.StatusMovedPermanently, "/" + cr.alias}
 					}
 				}
-				// Redirect if necessary
-				newAlias := app.db.GetCollectionRedirect(cr.alias)
-				if newAlias != "" {
-					return nil, impart.HTTPError{http.StatusFound, "/" + newAlias + "/"}
+				// Redirect through the complete rename history. Using the final
+				// alias means two consecutive renames need only one hop.
+				finalAlias := redirectCollectionAlias(app, cr.alias)
+				if finalAlias != "" {
+					return nil, impart.HTTPError{http.StatusMovedPermanently, collectionRedirectLocation(r, cr, finalAlias)}
 				}
 			}
 		}
@@ -1256,9 +1257,16 @@ func handleCollectionPostRedirect(app *App, w http.ResponseWriter, r *http.Reque
 	// Normalize the URL, redirecting user to consistent post URL
 	loc := fmt.Sprintf("/%s", slug)
 	if !app.cfg.App.SingleUser {
+		if finalAlias := redirectCollectionAlias(app, cr.alias); finalAlias != "" {
+			cr.alias = finalAlias
+		}
 		loc = fmt.Sprintf("/%s/%s", cr.alias, slug)
 	}
-	return impart.HTTPError{http.StatusFound, loc}
+	status := http.StatusFound
+	if cr.alias != vars["collection"] {
+		status = http.StatusMovedPermanently
+	}
+	return impart.HTTPError{status, loc}
 }
 
 func existingCollection(app *App, w http.ResponseWriter, r *http.Request) error {
@@ -1351,7 +1359,11 @@ func existingCollection(app *App, w http.ResponseWriter, r *http.Request) error 
 	}
 
 	addSessionFlash(app, w, r, "Blog updated!", nil)
-	return impart.HTTPError{http.StatusFound, "/me/c/" + collAlias}
+	redirectAlias := collAlias
+	if c.Alias != nil && *c.Alias != "" {
+		redirectAlias = *c.Alias
+	}
+	return impart.HTTPError{http.StatusFound, "/me/c/" + redirectAlias}
 }
 
 // collectionAliasFromReq takes a request and returns the collection alias

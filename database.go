@@ -111,6 +111,7 @@ type writestore interface {
 	GetPinnedPosts(coll *CollectionObj, includeFuture bool) (*[]PublicPost, error)
 	RemoveCollectionRedirect(t *sql.Tx, alias string) error
 	GetCollectionRedirect(alias string) (new string)
+	ResolveCollectionRedirect(alias string) string
 	IsCollectionAttributeOn(id int64, attr string) bool
 	CollectionHasAttribute(id int64, attr string) bool
 
@@ -979,6 +980,16 @@ func (db *datastore) UpdateCollection(app *App, c *SubmittedCollection, alias st
 		*c.Description = parse.Truncate(*c.Description, collMaxLengthDescription)
 	}
 
+	// Collection aliases are the public blog address. Normalize the requested
+	// value before validating it and before using it in the rename transaction.
+	if c.Alias != nil {
+		newAlias := getSlug(*c.Alias, "")
+		if newAlias == "" || !author.IsValidUsername(app.cfg, newAlias) {
+			return impart.HTTPError{http.StatusPreconditionFailed, "Collection alias isn't valid."}
+		}
+		c.Alias = &newAlias
+	}
+
 	q := query.NewUpdate().
 		SetStringPtr(c.Title, "title").
 		SetStringPtr(c.Description, "description").
@@ -1004,7 +1015,7 @@ func (db *datastore) UpdateCollection(app *App, c *SubmittedCollection, alias st
 	// WHERE values
 	q.Where("alias = ? AND owner_id = ?", alias, c.OwnerID)
 
-	if q.Updates == "" && c.Monetization == nil {
+	if q.Updates == "" && c.Monetization == nil && c.Alias == nil {
 		return ErrPostNoUpdatableVals
 	}
 
@@ -1148,7 +1159,20 @@ func (db *datastore) UpdateCollection(app *App, c *SubmittedCollection, alias st
 		}
 	}
 
-	rowsAffected, _ = res.RowsAffected()
+	// Rename the blog address after ordinary settings have been saved. The
+	// rename is a small transaction that updates the stable collection ID and
+	// reconciles every historical alias, so the number of posts has no effect
+	// on its cost.
+	if c.Alias != nil && *c.Alias != alias {
+		if err = db.RenameCollectionAlias(app, collID, alias, *c.Alias, c.OwnerID); err != nil {
+			return err
+		}
+		alias = *c.Alias
+	}
+
+	if res != nil {
+		rowsAffected, _ = res.RowsAffected()
+	}
 	if !changed || rowsAffected == 0 {
 		// Show the correct error message if nothing was updated
 		var dummy int
@@ -2367,14 +2391,10 @@ func (db *datastore) ChangeSettings(app *App, u *User, s *userSettings) error {
 		}
 
 		// Keep track of name changes for redirection
-		db.RemoveCollectionRedirect(t, newUsername)
-		_, err = t.Exec("UPDATE collectionredirects SET new_alias = ? WHERE new_alias = ?", newUsername, u.Username)
-		if err != nil {
+		if err = reconcileCollectionRedirects(t, u.Username, newUsername); err != nil {
+			t.Rollback()
 			log.Error("Unable to update collectionredirects: %v", err)
-		}
-		_, err = t.Exec("INSERT INTO collectionredirects (prev_alias, new_alias) VALUES (?, ?)", u.Username, newUsername)
-		if err != nil {
-			log.Error("Unable to add new collectionredirect: %v", err)
+			return ErrInternalGeneral
 		}
 
 		err = t.Commit()
@@ -2505,6 +2525,166 @@ func (db *datastore) GetCollectionRedirect(alias string) (new string) {
 		log.Error("Failed selecting from collectionredirects: %v", err)
 	}
 	return
+}
+
+const maxCollectionRedirectHops = 64
+
+// ResolveCollectionRedirect follows the complete rename history for an old
+// alias and returns the alias that currently owns the blog. The rename write
+// path normally compacts history into one row per old alias; the loop also
+// keeps manually-created chains and malformed cycles safe.
+func (db *datastore) ResolveCollectionRedirect(alias string) string {
+	if alias == "" {
+		return ""
+	}
+
+	seen := make(map[string]struct{}, 8)
+	current := alias
+	for i := 0; i < maxCollectionRedirectHops; i++ {
+		if _, ok := seen[current]; ok {
+			log.Error("Cycle detected in collection redirects at %q", current)
+			return ""
+		}
+		seen[current] = struct{}{}
+
+		next := db.GetCollectionRedirect(current)
+		if next == "" || next == current {
+			return current
+		}
+		current = next
+	}
+
+	log.Error("Too many collection redirect hops starting at %q", alias)
+	return ""
+}
+
+// ResolveExistingCollectionRedirect returns the final alias only when that
+// alias still has an active collection. This prevents redirecting readers to
+// a chain whose destination was deleted or otherwise left inconsistent.
+func (db *datastore) ResolveExistingCollectionRedirect(alias string) string {
+	finalAlias := db.ResolveCollectionRedirect(alias)
+	if finalAlias == "" || finalAlias == alias {
+		return ""
+	}
+	if _, err := db.GetCollection(finalAlias); err != nil {
+		return ""
+	}
+	return finalAlias
+}
+
+// reconcileCollectionRedirects records oldAlias -> newAlias while keeping all
+// earlier aliases pointed directly at the current name. When a name is reused,
+// its stale outgoing redirect is removed first.
+func reconcileCollectionRedirects(t *sql.Tx, oldAlias, newAlias string) error {
+	if oldAlias == "" || newAlias == "" || oldAlias == newAlias {
+		return nil
+	}
+
+	if _, err := t.Exec("DELETE FROM collectionredirects WHERE prev_alias = ?", newAlias); err != nil {
+		return err
+	}
+	if _, err := t.Exec("UPDATE collectionredirects SET new_alias = ? WHERE new_alias = ?", newAlias, oldAlias); err != nil {
+		return err
+	}
+	if _, err := t.Exec("DELETE FROM collectionredirects WHERE prev_alias = ?", oldAlias); err != nil {
+		return err
+	}
+	_, err := t.Exec("INSERT INTO collectionredirects (prev_alias, new_alias) VALUES (?, ?)", oldAlias, newAlias)
+	return err
+}
+
+// RenameCollectionAlias changes a blog's public alias without rewriting posts.
+// Posts and other content reference the stable collection ID, so publishing
+// during or after the rename keeps every article attached to the same blog.
+func (db *datastore) RenameCollectionAlias(app *App, collID int64, oldAlias, requestedAlias string, ownerID uint64) error {
+	newAlias := getSlug(requestedAlias, "")
+	if newAlias == "" || !author.IsValidUsername(app.cfg, newAlias) {
+		return impart.HTTPError{http.StatusPreconditionFailed, "Collection alias isn't valid."}
+	}
+	if oldAlias == newAlias {
+		return nil
+	}
+
+	var currentID, currentOwner int64
+	err := db.QueryRow("SELECT id, owner_id FROM collections WHERE alias = ?", oldAlias).Scan(&currentID, &currentOwner)
+	if err == sql.ErrNoRows {
+		return impart.HTTPError{http.StatusNotFound, "Collection doesn't exist."}
+	}
+	if err != nil {
+		log.Error("Failed selecting collection for rename %q: %v", oldAlias, err)
+		return err
+	}
+	if currentID != collID || currentOwner != int64(ownerID) {
+		return ErrUnauthorizedEditPost
+	}
+
+	var activeID int64
+	err = db.QueryRow("SELECT id FROM collections WHERE alias = ?", newAlias).Scan(&activeID)
+	if err == nil {
+		return impart.HTTPError{http.StatusConflict, "Collection alias already exists."}
+	}
+	if err != sql.ErrNoRows {
+		log.Error("Failed checking target collection alias %q: %v", newAlias, err)
+		return err
+	}
+	if db.PostIDExists(newAlias) {
+		return impart.HTTPError{http.StatusConflict, "Invalid collection name."}
+	}
+
+	t, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer t.Rollback()
+
+	var username string
+	if err := t.QueryRow("SELECT username FROM users WHERE id = ?", currentOwner).Scan(&username); err != nil {
+		log.Error("Failed selecting owner for collection rename: %v", err)
+		return err
+	}
+
+	// The primary blog shares its alias with the owner's username. Keep both
+	// identifiers consistent when that address is renamed.
+	if username == oldAlias {
+		var existingUserID int64
+		err := t.QueryRow("SELECT id FROM users WHERE username = ?", newAlias).Scan(&existingUserID)
+		if err == nil {
+			return impart.HTTPError{http.StatusConflict, "Username is already taken."}
+		}
+		if err != sql.ErrNoRows {
+			return err
+		}
+		if _, err := t.Exec("UPDATE users SET username = ? WHERE id = ?", newAlias, currentOwner); err != nil {
+			if db.isDuplicateKeyErr(err) {
+				return impart.HTTPError{http.StatusConflict, "Username is already taken."}
+			}
+			log.Error("Unable to update username during blog rename: %v", err)
+			return ErrInternalGeneral
+		}
+	}
+
+	res, err := t.Exec("UPDATE collections SET alias = ? WHERE id = ? AND owner_id = ?", newAlias, currentID, currentOwner)
+	if err != nil {
+		if db.isDuplicateKeyErr(err) {
+			return impart.HTTPError{http.StatusConflict, "Collection alias already exists."}
+		}
+		log.Error("Unable to update collection alias: %v", err)
+		return ErrInternalGeneral
+	}
+	if affected, _ := res.RowsAffected(); affected != 1 {
+		return ErrUnauthorizedEditPost
+	}
+
+	if err := reconcileCollectionRedirects(t, oldAlias, newAlias); err != nil {
+		log.Error("Unable to reconcile collection redirects: %v", err)
+		return ErrInternalGeneral
+	}
+
+	if err := t.Commit(); err != nil {
+		log.Error("Rolling back blog rename after Commit(): %v", err)
+		return err
+	}
+	return nil
 }
 
 func (db *datastore) DeleteCollection(alias string, userID int64) error {
