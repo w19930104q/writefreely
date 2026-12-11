@@ -760,9 +760,9 @@ func handleFetchCollectionInbox(app *App, w http.ResponseWriter, r *http.Request
 
 func makeActivityPost(hostName string, p *activitystreams.Person, url string, m interface{}) error {
 	if url == "" {
-        log.Error("Target POST URL is empty! Person: %+v, Activity: %+v", p, m)
-        return fmt.Errorf("target POST URL is empty")
-    }
+		log.Error("Target POST URL is empty! Person: %+v, Activity: %+v", p, m)
+		return fmt.Errorf("target POST URL is empty")
+	}
 
 	log.Info("POST %s", url)
 	b, err := json.Marshal(m)
@@ -946,6 +946,28 @@ func deleteFederatedPost(app *App, p *PublicPost, collID int64) error {
 	return nil
 }
 
+// newPostDeliveryActivity builds the Create or Update activity that carries
+// a post object to follower inboxes.
+//
+// The activity IRI is given an action-specific fragment so that Create,
+// Update and Delete activities never share the same IRI. The embedded
+// object keeps its stable, post-derived ID: remote instances key stored
+// posts off the object ID, so re-delivering a Create is idempotent (it never
+// creates a duplicate post) while an Update refreshes the same post and a
+// Delete removes it.
+func newPostDeliveryActivity(o *activitystreams.Object, isUpdate bool) *activitystreams.Activity {
+	if isUpdate {
+		a := activitystreams.NewUpdateActivity(o)
+		a.ID = o.ID + "#Update"
+		return a
+	}
+	a := activitystreams.NewCreateActivity(o)
+	a.To = o.To
+	a.CC = o.CC
+	a.ID = o.ID + "#Create"
+	return a
+}
+
 func federatePost(app *App, p *PublicPost, collID int64, isUpdate bool) error {
 	// If app is private, do not federate
 	if app.cfg.App.Private {
@@ -1005,12 +1027,8 @@ func federatePost(app *App, p *PublicPost, collID int64, isUpdate bool) error {
 		if isUpdate {
 			label = "Update"
 			na.Updated = &p.Updated
-			activity = activitystreams.NewUpdateActivity(na)
-		} else {
-			activity = activitystreams.NewCreateActivity(na)
-			activity.To = na.To
-			activity.CC = na.CC
 		}
+		activity = newPostDeliveryActivity(na, isUpdate)
 		// and post it to that sharedInbox
 		if debugging {
 			logOutgoingActivity(label, activity)

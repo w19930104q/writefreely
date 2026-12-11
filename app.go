@@ -444,6 +444,13 @@ func Initialize(apper Apper, debug bool) (*App, error) {
 
 	initActivityPub(apper.App())
 
+	// Start the asynchronous federation delivery queue so publish, edit and
+	// delete requests never block on remote inbox delivery.
+	if apper.App().cfg.App.Federation {
+		log.Info("Starting federation delivery queue...")
+		startFederationQueue()
+	}
+
 	if apper.App().cfg.Email.Enabled() {
 		log.Info("Starting publish jobs queue...")
 		go startPublishJobsQueue(apper.App())
@@ -1016,6 +1023,9 @@ func connectToDatabase(app *App) {
 }
 
 func shutdown(app *App) {
+	// Let in-flight federation deliveries finish while the database is
+	// still available.
+	shutdownFederationQueue()
 	log.Info("Closing database connection...")
 	app.db.Close()
 	if strings.HasPrefix(app.cfg.Server.Bind, "/") {

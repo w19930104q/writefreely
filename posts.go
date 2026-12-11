@@ -696,7 +696,7 @@ func newPost(app *App, w http.ResponseWriter, r *http.Request) error {
 
 	if newPost.Collection != nil {
 		if !app.cfg.App.Private && app.cfg.App.Federation && !newPost.Created.After(time.Now()) {
-			go federatePost(app, newPost, newPost.Collection.ID, false)
+			queueFederation(app, newPost, newPost.Collection.ID, federatedActionCreate)
 		}
 		if app.cfg.Email.Enabled() && newPost.Collection.EmailSubsEnabled() {
 			go app.db.InsertJob(&PostJob{
@@ -814,7 +814,7 @@ func existingPost(app *App, w http.ResponseWriter, r *http.Request) error {
 		if err == nil && !app.cfg.App.Private && app.cfg.App.Federation {
 			coll.hostName = app.cfg.App.Host
 			pRes.Collection = &CollectionObj{Collection: *coll}
-			go federatePost(app, pRes, pRes.Collection.ID, true)
+			queueFederation(app, pRes, pRes.Collection.ID, federatedActionUpdate)
 		}
 	}
 
@@ -953,7 +953,7 @@ func deletePost(app *App, w http.ResponseWriter, r *http.Request) error {
 		t.Commit()
 	}
 	if coll != nil && !app.cfg.App.Private && app.cfg.App.Federation {
-		go deleteFederatedPost(app, pp, collID.Int64)
+		queueFederation(app, pp, collID.Int64, federatedActionDelete)
 	}
 
 	return impart.HTTPError{Status: http.StatusNoContent}
@@ -1011,7 +1011,7 @@ func addPost(app *App, w http.ResponseWriter, r *http.Request) error {
 		if !app.cfg.App.Private && app.cfg.App.Federation {
 			if !pRes.Post.Created.After(time.Now()) {
 				pRes.Post.Collection.hostName = app.cfg.App.Host
-				go federatePost(app, pRes.Post, pRes.Post.Collection.ID, false)
+				queueFederation(app, pRes.Post, pRes.Post.Collection.ID, federatedActionCreate)
 			}
 		}
 		if app.cfg.Email.Enabled() && pRes.Post.Collection.EmailSubsEnabled() {
